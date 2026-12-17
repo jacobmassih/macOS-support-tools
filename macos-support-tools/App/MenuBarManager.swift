@@ -23,22 +23,28 @@ struct MenuBarManager: View {
 
             Divider().padding(.vertical, 2)
 
-            Toggle("Show Temperature", isOn: $thermalManager.showTemperatureInMenuBar)
+            Toggle("Show System Monitor", isOn: $thermalManager.showSystemStatsInMenuBar)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(ThermalManager.detailValue(label: "CPU", value: thermalManager.reading.cpuCelsius))
-                Text(ThermalManager.detailValue(label: "GPU", value: thermalManager.reading.gpuCelsius))
-                Text(thermalManager.statusDescription)
-                Text("Updated: \(thermalManager.lastUpdatedDescription)")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            if thermalManager.showSystemStatsInMenuBar {
+                Toggle("Usage % (CPU / GPU / MEM)", isOn: $thermalManager.showUsagePercentages)
+                Toggle("Temperatures (°C)", isOn: $thermalManager.showTemperatures)
 
-            if let lastError = thermalManager.reading.lastError {
-                Text(lastError)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(thermalManager.cpuDetailDescription)
+                    Text(thermalManager.gpuDetailDescription)
+                    Text(thermalManager.memoryDetailDescription)
+                    Text(thermalManager.statusDescription)
+                    Text("Updated: \(thermalManager.lastUpdatedDescription)")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if let lastError = thermalManager.reading.lastError {
+                    Text(lastError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Divider().padding(.vertical, 2)

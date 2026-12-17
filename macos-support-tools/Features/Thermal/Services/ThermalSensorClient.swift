@@ -1,23 +1,97 @@
 import Foundation
 import IOKit
 
-struct ThermalSensorClient {
-    var read: @Sendable () async throws -> ThermalReading
+nonisolated struct ThermalSensorClient: Sendable {
+    var read: @Sendable (_ includeUsage: Bool, _ includeTemperatures: Bool) async throws -> ThermalReading
+
+    func read() async throws -> ThermalReading {
+        try await read(true, true)
+    }
 }
 
 extension ThermalSensorClient {
-    static let live = ThermalSensorClient {
+    static let live = ThermalSensorClient { includeUsage, includeTemperatures in
         try await Task.detached(priority: .utility) {
-            try SMCThermalSensorReader.shared.read()
+            try Self.readLive(
+                includeUsage: includeUsage,
+                includeTemperatures: includeTemperatures
+            )
         }.value
     }
 
     static func mock(_ read: @escaping @Sendable () async throws -> ThermalReading) -> ThermalSensorClient {
+        ThermalSensorClient { _, _ in
+            try await read()
+        }
+    }
+
+    static func mock(
+        _ read: @escaping @Sendable (_ includeUsage: Bool, _ includeTemperatures: Bool) async throws -> ThermalReading
+    ) -> ThermalSensorClient {
         ThermalSensorClient(read: read)
+    }
+
+    nonisolated static func combineReading(
+        usage: SystemUsageMetrics?,
+        temperatureResult: Result<ThermalReading, Error>?,
+        timestamp: Date = Date()
+    ) throws -> ThermalReading {
+        var reading = ThermalReading(
+            cpuUsagePercent: usage?.cpuUsagePercent,
+            gpuUsagePercent: usage?.gpuUsagePercent,
+            memoryUsagePercent: usage?.memoryUsage?.percent,
+            memoryUsedBytes: usage?.memoryUsage?.usedBytes,
+            memoryTotalBytes: usage?.memoryUsage?.totalBytes,
+            lastUpdated: timestamp,
+            status: .available,
+            lastError: nil
+        )
+
+        if let temperatureResult {
+            switch temperatureResult {
+            case .success(let thermal):
+                reading.cpuCelsius = thermal.cpuCelsius
+                reading.gpuCelsius = thermal.gpuCelsius
+                if !reading.hasAnyMetric {
+                    reading.status = thermal.status
+                    reading.lastError = thermal.lastError
+                } else if thermal.status == .unavailable {
+                    reading.lastError = thermal.lastError
+                }
+            case .failure(let error):
+                if !reading.hasAnyMetric {
+                    throw error
+                }
+                reading.lastError = error.localizedDescription
+            }
+        } else if !reading.hasAnyMetric {
+            reading.status = .unavailable
+            reading.lastError = "System usage metrics are unavailable."
+        }
+
+        return reading
+    }
+
+    private nonisolated static func readLive(
+        includeUsage: Bool,
+        includeTemperatures: Bool
+    ) throws -> ThermalReading {
+        let usage = includeUsage ? SystemMetricsReader.shared.readUsage() : nil
+        let temperatureResult: Result<ThermalReading, Error>?
+
+        if includeTemperatures {
+            temperatureResult = Result {
+                try SMCThermalSensorReader.shared.read()
+            }
+        } else {
+            temperatureResult = nil
+        }
+
+        return try combineReading(usage: usage, temperatureResult: temperatureResult)
     }
 }
 
-enum ThermalSensorError: LocalizedError, Equatable {
+nonisolated enum ThermalSensorError: LocalizedError, Equatable {
     case serviceUnavailable
     case connectionFailed(kern_return_t)
     case unsupportedLayout
@@ -34,7 +108,7 @@ enum ThermalSensorError: LocalizedError, Equatable {
     }
 }
 
-enum SMCSensorRole: Equatable {
+nonisolated enum SMCSensorRole: Equatable, Sendable {
     case cpu
     case gpu
 }
@@ -180,17 +254,17 @@ enum SMCDecoder {
     }
 }
 
-private enum SMCMethod: UInt32 {
+private nonisolated enum SMCMethod: UInt32 {
     case readKey = 2
 }
 
-private enum SMCCommand: UInt8 {
+private nonisolated enum SMCCommand: UInt8 {
     case readBytes = 5
     case keyFromIndex = 8
     case readKeyInfo = 9
 }
 
-struct SMCKeyInfo: Equatable, Sendable {
+nonisolated struct SMCKeyInfo: Equatable, Sendable {
     var dataSize: UInt32 = 0
     var dataType: UInt32 = 0
     var dataAttributes: UInt8 = 0
@@ -210,7 +284,7 @@ struct SMCKeyInfo: Equatable, Sendable {
     }
 }
 
-struct SMCVersion: Equatable, Sendable {
+nonisolated struct SMCVersion: Equatable, Sendable {
     var major: UInt8 = 0
     var minor: UInt8 = 0
     var build: UInt8 = 0
@@ -220,7 +294,7 @@ struct SMCVersion: Equatable, Sendable {
     nonisolated init() {}
 }
 
-struct SMCPowerLimitData: Equatable, Sendable {
+nonisolated struct SMCPowerLimitData: Equatable, Sendable {
     var version: UInt16 = 0
     var length: UInt16 = 0
     var cpuPLimit: UInt32 = 0
@@ -230,7 +304,7 @@ struct SMCPowerLimitData: Equatable, Sendable {
     nonisolated init() {}
 }
 
-struct SMCParamStruct: Sendable {
+nonisolated struct SMCParamStruct: Sendable {
     /// Byte size of the kernel's `SMCParamStruct`. Swift makes no C layout guarantee, so this
     /// is asserted before any call rather than assumed: a mismatch silently corrupts every reply.
     nonisolated static let kernelSize = 80
@@ -264,7 +338,7 @@ struct SMCParamStruct: Sendable {
     }
 }
 
-struct SMCSensor: Equatable, Sendable {
+nonisolated struct SMCSensor: Equatable, Sendable {
     var key: UInt32
     var role: SMCSensorRole
     var info: SMCKeyInfo
@@ -272,7 +346,7 @@ struct SMCSensor: Equatable, Sendable {
 
 /// One SMC request/response round trip. Injected so the key-table walk, sensor classification
 /// and sample aggregation can be exercised without an AppleSMC connection.
-struct SMCTransport: Sendable {
+nonisolated struct SMCTransport: Sendable {
     var call: @Sendable (SMCParamStruct) -> SMCParamStruct?
 
     nonisolated init(call: @escaping @Sendable (SMCParamStruct) -> SMCParamStruct?) {
@@ -282,7 +356,7 @@ struct SMCTransport: Sendable {
 
 /// Walks the SMC key table, keeps the keys with supported temperature data, and turns a
 /// sweep of those sensors into a `ThermalReading`.
-struct SMCSensorScanner {
+nonisolated struct SMCSensorScanner {
     private let transport: SMCTransport
 
     nonisolated init(transport: SMCTransport) {
@@ -330,10 +404,14 @@ struct SMCSensorScanner {
         return discovered
     }
 
+    private nonisolated static let maxReasonableKeyCount: UInt32 = 16_384
+
     nonisolated func keyCount() -> UInt32? {
         let key = SMCDecoder.key("#KEY")
 
-        guard let info = keyInfo(for: key), info.dataSize >= 4 else {
+        guard let info = keyInfo(for: key),
+              info.dataSize >= 4,
+              info.dataType == SMCDecoder.key("ui32") else {
             return nil
         }
 
@@ -347,7 +425,8 @@ struct SMCSensorScanner {
         }
 
         let bytes = output.bytesArray
-        return UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+        let count = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+        return count <= Self.maxReasonableKeyCount ? count : nil
     }
 
     nonisolated func key(at index: UInt32) -> UInt32? {
@@ -388,7 +467,7 @@ struct SMCSensorScanner {
 /// Holds the discovered sensor set across polls. Discovery costs a full key-table walk, so it
 /// runs once; an empty sweep is deliberately not cached so a transient SMC failure can recover
 /// on the next poll instead of pinning the app to "unavailable" forever.
-final class SMCSensorCache: @unchecked Sendable {
+nonisolated final class SMCSensorCache: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedSensors: [SMCSensor]?
 

@@ -6,7 +6,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     case keyboard = "Keyboard"
     case cleanup = "Disk Cleanup"
     case citrix = "Citrix"
-    case thermal = "Temperature"
+    case thermal = "System Monitor"
     case devices = "Devices"
     case app = "App"
 
@@ -19,7 +19,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .keyboard: return "keyboard"
         case .cleanup: return "sparkle.magnifyingglass"
         case .citrix: return "rectangle.connected.to.line.below"
-        case .thermal: return "thermometer.medium"
+        case .thermal: return "cpu"
         case .devices: return "rectangle.stack.badge.plus"
         case .app: return "gearshape"
         }

@@ -1126,35 +1126,187 @@ struct macos_support_toolsTests {
         #expect(scanResult.id == .logs)
     }
 
-    @Test func thermalMenuBarFormattingHandlesFullPartialUnavailableAndStaleReadings() {
+    @Test func thermalMenuBarFormattingHandlesUsageTemperaturesPartialAndStaleReadings() {
         let now = Date(timeIntervalSince1970: 10_000)
         let freshDate = now.addingTimeInterval(-5)
         let staleDate = now.addingTimeInterval(-60)
 
-        #expect(ThermalManager.menuBarTitle(
-            for: ThermalReading(cpuCelsius: 60.6, gpuCelsius: 54.2, lastUpdated: freshDate, status: .available, lastError: nil),
-            now: now
-        ) == "CPU 61°C  GPU 54°C")
+        let fullReading = ThermalReading(
+            cpuUsagePercent: 18.4,
+            gpuUsagePercent: 12.6,
+            memoryUsagePercent: 64.2,
+            memoryUsedBytes: 15_400_000_000,
+            memoryTotalBytes: 24_000_000_000,
+            cpuCelsius: 60.6,
+            gpuCelsius: 54.2,
+            lastUpdated: freshDate,
+            status: .available,
+            lastError: nil
+        )
+        #expect(ThermalManager.menuBarTitle(for: fullReading, now: now) == "CPU 18% 61°C  GPU 13% 54°C  MEM 64%")
+        #expect(ThermalManager.menuBarTitle(for: fullReading, includeUsage: true, includeTemperatures: false, now: now) == "CPU 18%  GPU 13%  MEM 64%")
+        #expect(ThermalManager.menuBarTitle(for: fullReading, includeUsage: false, includeTemperatures: true, now: now) == "CPU 61°C  GPU 54°C")
+
         #expect(ThermalManager.menuBarTitle(
             for: ThermalReading(cpuCelsius: 60.4, gpuCelsius: nil, lastUpdated: freshDate, status: .available, lastError: nil),
+            includeUsage: false,
+            includeTemperatures: true,
             now: now
         ) == "CPU 60°C")
         #expect(ThermalManager.menuBarTitle(
             for: ThermalReading(cpuCelsius: nil, gpuCelsius: 54.6, lastUpdated: freshDate, status: .available, lastError: nil),
+            includeUsage: false,
+            includeTemperatures: true,
             now: now
         ) == "GPU 55°C")
         #expect(ThermalManager.menuBarTitle(
-            for: ThermalReading(cpuCelsius: nil, gpuCelsius: nil, lastUpdated: now, status: .unavailable, lastError: nil),
+            for: ThermalReading(lastUpdated: now, status: .unavailable, lastError: nil),
+            includeUsage: true,
+            includeTemperatures: true,
+            now: now
+        ) == "Stats --")
+        #expect(ThermalManager.menuBarTitle(
+            for: ThermalReading(lastUpdated: now, status: .unavailable, lastError: nil),
+            includeUsage: false,
+            includeTemperatures: true,
             now: now
         ) == "Temp --")
         #expect(ThermalManager.menuBarTitle(
+            for: fullReading,
+            now: staleDate.addingTimeInterval(120)
+        ) == "Stats --")
+        #expect(ThermalManager.menuBarTitle(
             for: ThermalReading(cpuCelsius: 60.6, gpuCelsius: 54.2, lastUpdated: staleDate, status: .available, lastError: nil),
+            includeUsage: false,
+            includeTemperatures: true,
             now: now
         ) == "Temp --")
     }
 
+    @Test func systemMetricsDecoderComputesCPUUsageDeltasAndClamps() {
+        let previous = CPUTickSample(user: 100, system: 50, idle: 350, nice: 0)
+        let current = CPUTickSample(user: 160, system: 70, idle: 470, nice: 20)
+        // Active deltas: 60 + 20 + 20 = 100; idle delta = 120; total = 220.
+        let usage = SystemMetricsDecoder.cpuUsagePercent(previous: previous, current: current)
+        #expect(usage != nil)
+        #expect(abs((usage ?? 0) - (100.0 / 220.0 * 100.0)) < 0.01)
+
+        // Wraparound on 32-bit counters still computes valid deltas.
+        let wrapped = SystemMetricsDecoder.cpuUsagePercent(
+            previous: CPUTickSample(user: UInt32.max - 9, system: 10, idle: 100, nice: 0),
+            current: CPUTickSample(user: 10, system: 10, idle: 180, nice: 0)
+        )
+        #expect(wrapped == 20.0)
+
+        // Zero total delta returns nil.
+        #expect(SystemMetricsDecoder.cpuUsagePercent(previous: previous, current: previous) == nil)
+    }
+
+    @Test func systemMetricsDecoderComputesMemoryUsageSnapshots() {
+        let snapshot = SystemMetricsDecoder.memoryUsage(
+            counts: VMPageCounts(internalPages: 1_000, purgeablePages: 200, wiredPages: 400, compressedPages: 300),
+            pageSize: 16_384,
+            totalPhysicalMemory: 3_000 * 16_384
+        )
+        // (1000 - 200) + 400 + 300 = 1500 / 3000 = 50%
+        #expect(snapshot?.usedBytes == 1_500 * 16_384)
+        #expect(snapshot?.totalBytes == 3_000 * 16_384)
+        #expect(snapshot?.percent == 50.0)
+
+        // Purgeable > internal safely clamps app pages to 0; overflow clamps to physical memory.
+        let clamped = SystemMetricsDecoder.memoryUsage(
+            counts: VMPageCounts(internalPages: 10, purgeablePages: 50, wiredPages: 5_000, compressedPages: 0),
+            pageSize: 16_384,
+            totalPhysicalMemory: 2_000 * 16_384
+        )
+        #expect(clamped?.usedBytes == 2_000 * 16_384)
+        #expect(clamped?.percent == 100.0)
+
+        #expect(SystemMetricsDecoder.memoryUsage(
+            counts: VMPageCounts(internalPages: 10, purgeablePages: 0, wiredPages: 10, compressedPages: 0),
+            pageSize: 0,
+            totalPhysicalMemory: 1_024
+        ) == nil)
+        #expect(SystemMetricsDecoder.memoryUsage(
+            counts: VMPageCounts(internalPages: 10, purgeablePages: 0, wiredPages: 10, compressedPages: 0),
+            pageSize: 16_384,
+            totalPhysicalMemory: 0
+        ) == nil)
+        #expect(MemoryUsageSnapshot(usedBytes: 512, totalBytes: 0).percent == nil)
+    }
+
+    @Test func systemMetricsDecoderExtractsAndClampsGPUUtilization() {
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": NSNumber(value: 42)]) == 42.0)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Renderer Utilization %": 33.5]) == 33.5)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Tiler Utilization %": 18]) == 18.0)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": 150]) == 100.0)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": -5]) == 0.0)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": NSNumber(value: true)]) == nil)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": "bad"]) == nil)
+        #expect(SystemMetricsDecoder.gpuUsagePercent(from: ["Device Utilization %": Double.nan]) == nil)
+
+        let maxGPU = SystemMetricsDecoder.maximumGPUUsagePercent(from: [
+            ["Renderer Utilization %": 12],
+            ["Device Utilization %": 67],
+            ["Other": 99]
+        ])
+        #expect(maxGPU == 67.0)
+    }
+
+    @Test func thermalSensorClientCombinesUsageAndTemperatureResults() throws {
+        let usage = SystemUsageMetrics(
+            cpuUsagePercent: 25,
+            gpuUsagePercent: 10,
+            memoryUsage: MemoryUsageSnapshot(usedBytes: 8_000_000_000, totalBytes: 16_000_000_000)
+        )
+        let timestamp = Date(timeIntervalSince1970: 1_234)
+
+        let combined = try ThermalSensorClient.combineReading(
+            usage: usage,
+            temperatureResult: .success(ThermalReading(cpuCelsius: 55, gpuCelsius: 48, lastUpdated: timestamp, status: .available, lastError: nil)),
+            timestamp: timestamp
+        )
+        #expect(combined.status == .available)
+        #expect(combined.cpuUsagePercent == 25)
+        #expect(combined.memoryUsagePercent == 50)
+        #expect(combined.cpuCelsius == 55)
+        #expect(combined.gpuCelsius == 48)
+        #expect(combined.lastError == nil)
+
+        // Failing SMC still yields available usage metrics alongside a non-fatal error note.
+        let usageWithSMCError = try ThermalSensorClient.combineReading(
+            usage: usage,
+            temperatureResult: .failure(ThermalSensorError.serviceUnavailable),
+            timestamp: timestamp
+        )
+        #expect(usageWithSMCError.status == .available)
+        #expect(usageWithSMCError.cpuUsagePercent == 25)
+        #expect(usageWithSMCError.cpuCelsius == nil)
+        #expect(usageWithSMCError.lastError == ThermalSensorError.serviceUnavailable.errorDescription)
+
+        // When no usage metrics exist and SMC throws, the error propagates.
+        #expect(throws: ThermalSensorError.serviceUnavailable) {
+            try ThermalSensorClient.combineReading(
+                usage: nil,
+                temperatureResult: .failure(ThermalSensorError.serviceUnavailable),
+                timestamp: timestamp
+            )
+        }
+
+        // Empty usage-only snapshot reports unavailable.
+        let unavailableUsage = try ThermalSensorClient.combineReading(
+            usage: SystemUsageMetrics(cpuUsagePercent: nil, gpuUsagePercent: nil, memoryUsage: nil),
+            temperatureResult: nil,
+            timestamp: timestamp
+        )
+        #expect(unavailableUsage.status == .unavailable)
+    }
+
     @Test @MainActor func thermalManagerRefreshUsesMockSensorClient() async {
         let expectedReading = ThermalReading(
+            cpuUsagePercent: 22,
+            gpuUsagePercent: 15,
+            memoryUsagePercent: 58,
             cpuCelsius: 63.2,
             gpuCelsius: 55.8,
             lastUpdated: Date(timeIntervalSince1970: 1_000),
@@ -1173,26 +1325,88 @@ struct macos_support_toolsTests {
         #expect(manager.menuBarTitle == "Support Tools")
     }
 
-    @Test @MainActor func thermalManagerRefreshReportsSensorErrors() async {
+    @Test @MainActor func thermalManagerRefreshReportsSensorErrorsAndPreservesPriorMetrics() async {
+        let flag = RefreshFlag()
+        let initialDate = Date()
         let manager = ThermalManager(
             sensorClient: .mock {
-                throw ThermalSensorError.serviceUnavailable
+                if await flag.shouldThrow {
+                    throw ThermalSensorError.serviceUnavailable
+                }
+                return ThermalReading(
+                    cpuUsagePercent: 30,
+                    gpuUsagePercent: 12,
+                    memoryUsagePercent: 55,
+                    cpuCelsius: 61,
+                    gpuCelsius: 52,
+                    lastUpdated: initialDate,
+                    status: .available,
+                    lastError: nil
+                )
             },
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
+        manager.showSystemStatsInMenuBar = true
 
+        // First error with no prior reading produces empty failed state.
+        await flag.setShouldThrow(true)
         await manager.refresh()
-
         #expect(manager.reading.cpuCelsius == nil)
-        #expect(manager.reading.gpuCelsius == nil)
         #expect(manager.reading.status == .failed("Temperature sensors are unavailable on this Mac."))
         #expect(manager.reading.lastError == "Temperature sensors are unavailable on this Mac.")
-        #expect(manager.reading.lastUpdated != nil)
-        #expect(manager.statusDescription == "Temperature reading failed")
+        #expect(manager.statusDescription == "System metrics refresh failed")
+
+        // Successful reading followed by transient error keeps prior metrics until staleInterval expires.
+        await flag.setShouldThrow(false)
+        await manager.refresh()
+        await flag.setShouldThrow(true)
+        await manager.refresh()
+        #expect(manager.reading.cpuUsagePercent == 30)
+        #expect(manager.reading.cpuCelsius == 61)
+        #expect(manager.reading.status == .failed("Temperature sensors are unavailable on this Mac."))
+        #expect(manager.menuBarTitle == "CPU 30% 61°C  GPU 12% 52°C  MEM 55%")
+        #expect(manager.statusDescription(now: initialDate.addingTimeInterval(ThermalManager.staleInterval + 10)) == "System metrics stale")
     }
 
-    @Test @MainActor func thermalManagerPersistsTemperatureMenuBarSetting() {
+    @Test @MainActor func thermalManagerInitDoesNotTriggerPollingOrWriteDefaults() async throws {
+        let suiteName = "macos-support-tools-init-tests-\(UUID().uuidString)"
+        let userDefaults = UserDefaults(suiteName: suiteName)!
+        userDefaults.removePersistentDomain(forName: suiteName)
+        defer { userDefaults.removePersistentDomain(forName: suiteName) }
+
+        let counter = RefreshCounter()
+        // Unset defaults must stay absent from persistent domain after init.
+        let defaultManager = ThermalManager(
+            sensorClient: .mock {
+                _ = await counter.increment()
+                return .idle
+            },
+            userDefaults: userDefaults,
+            startsPolling: true
+        )
+        let persistentDomain = userDefaults.persistentDomain(forName: suiteName) ?? [:]
+        #expect(!defaultManager.showSystemStatsInMenuBar)
+        #expect(persistentDomain[ThermalManager.DefaultsKey.showSystemStatsInMenuBar] == nil)
+        #expect(persistentDomain[ThermalManager.DefaultsKey.showUsagePercentages] == nil)
+        #expect(persistentDomain[ThermalManager.DefaultsKey.showTemperatures] == nil)
+
+        // Pre-enabled defaults with `startsPolling: false` must NOT fire `didSet` polling during init.
+        userDefaults.set(true, forKey: ThermalManager.DefaultsKey.showSystemStatsInMenuBar)
+        let previewManager = ThermalManager(
+            sensorClient: .mock {
+                _ = await counter.increment()
+                return .idle
+            },
+            userDefaults: userDefaults,
+            startsPolling: false
+        )
+        #expect(previewManager.showSystemStatsInMenuBar)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await counter.value == 0)
+    }
+
+    @Test @MainActor func thermalManagerPersistsSystemMonitorSettings() {
         let userDefaults = makeIsolatedUserDefaults()
         let manager = ThermalManager(
             sensorClient: .mock { .idle },
@@ -1200,7 +1414,9 @@ struct macos_support_toolsTests {
             startsPolling: false
         )
 
-        manager.showTemperatureInMenuBar = true
+        manager.showSystemStatsInMenuBar = true
+        manager.showUsagePercentages = false
+        manager.showTemperatures = true
 
         let restoredManager = ThermalManager(
             sensorClient: .mock { .idle },
@@ -1208,8 +1424,10 @@ struct macos_support_toolsTests {
             startsPolling: false
         )
 
-        #expect(userDefaults.bool(forKey: ThermalManager.DefaultsKey.showTemperatureInMenuBar))
-        #expect(restoredManager.showTemperatureInMenuBar)
+        #expect(userDefaults.bool(forKey: ThermalManager.DefaultsKey.showSystemStatsInMenuBar))
+        #expect(restoredManager.showSystemStatsInMenuBar)
+        #expect(!restoredManager.showUsagePercentages)
+        #expect(restoredManager.showTemperatures)
     }
 
     /// The kernel's `SMCParamStruct` is 80 bytes. Swift gives no C layout guarantee and will
@@ -1437,7 +1655,7 @@ struct macos_support_toolsTests {
         #expect(sweeps == 1)
     }
 
-    @Test func smcSensorScannerReturnsNoKeyCountWhenTableReadFails() {
+    @Test func smcSensorScannerReturnsNoKeyCountWhenTableReadFailsOrCountIsImplausible() {
         // Key info for `#KEY` resolves, but the follow-up byte read does not.
         let scanner = SMCSensorScanner(transport: SMCTransport { input in
             guard input.data8 == 9 else { return nil }
@@ -1448,23 +1666,41 @@ struct macos_support_toolsTests {
 
         #expect(scanner.keyCount() == nil)
         #expect(scanner.discoverSensors().isEmpty)
+
+        // Absurd `#KEY` counts must be rejected instead of spinning for billions of iterations.
+        let oversized = SMCSensorScanner(transport: SMCTransport { input in
+            var output = SMCParamStruct()
+            switch input.data8 {
+            case 9:
+                output.keyInfo = SMCKeyInfo(dataSize: 4, dataType: SMCDecoder.key("ui32"))
+                return output
+            case 5:
+                output.setBytesForTests([0xff, 0xff, 0xff, 0xff])
+                return output
+            default:
+                return nil
+            }
+        })
+        #expect(oversized.keyCount() == nil)
     }
 
-    /// `.live` talks to real hardware, which a CI VM may not expose. Either outcome is fine;
-    /// what this pins down is that the IOKit path runs end to end without trapping and never
-    /// reports a temperature outside a believable range.
+    /// `.live` talks to real hardware, which a CI VM may not expose for SMC/GPU. Usage stats
+    /// from Mach should always be plausible, and temperatures (when present) must stay in range.
     @Test func liveThermalSensorClientReadsOrReportsUnavailable() async {
         do {
             let reading = try await ThermalSensorClient.live.read()
 
             switch reading.status {
             case .available:
-                #expect(reading.hasAnyTemperature)
+                #expect(reading.hasAnyMetric)
+                for value in [reading.cpuUsagePercent, reading.gpuUsagePercent, reading.memoryUsagePercent].compactMap({ $0 }) {
+                    #expect(value >= 0 && value <= 100)
+                }
                 for value in [reading.cpuCelsius, reading.gpuCelsius].compactMap({ $0 }) {
                     #expect(SMCDecoder.isPlausibleTemperature(value))
                 }
             case .unavailable:
-                #expect(!reading.hasAnyTemperature)
+                #expect(!reading.hasAnyMetric)
                 #expect(reading.lastError != nil)
             case .idle, .failed:
                 Issue.record("live read returned an unexpected status: \(reading.status)")
@@ -1484,33 +1720,51 @@ struct macos_support_toolsTests {
             startsPolling: false
         )
 
-        #expect(manager.statusDescription == "Temperature display disabled")
+        #expect(manager.statusDescription == "System monitor display disabled")
         #expect(manager.lastUpdatedDescription == "Never")
+        #expect(manager.cpuDetailDescription == "CPU --")
+        #expect(manager.gpuDetailDescription == "GPU --")
+        #expect(manager.memoryDetailDescription == "Memory --")
 
-        manager.showTemperatureInMenuBar = true
-        #expect(manager.statusDescription == "Waiting for temperature reading")
-        #expect(manager.menuBarTitle == "Temp --")
+        manager.showSystemStatsInMenuBar = true
+        #expect(manager.statusDescription == "Waiting for system metrics")
+        #expect(manager.menuBarTitle == "Stats --")
     }
 
     @MainActor
     @Test func thermalManagerReportsAvailableStaleAndUnavailableStates() async {
         let fresh = ThermalManager(
             sensorClient: .mock {
-                ThermalReading(cpuCelsius: 61, gpuCelsius: 55, lastUpdated: Date(), status: .available, lastError: nil)
+                ThermalReading(
+                    cpuUsagePercent: 21,
+                    gpuUsagePercent: 11,
+                    memoryUsagePercent: 60,
+                    memoryUsedBytes: 12_884_901_888,
+                    memoryTotalBytes: 21_474_836_480,
+                    cpuCelsius: 61,
+                    gpuCelsius: 55,
+                    lastUpdated: Date(),
+                    status: .available,
+                    lastError: nil
+                )
             },
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
-        fresh.showTemperatureInMenuBar = true
+        fresh.showSystemStatsInMenuBar = true
         await fresh.refresh()
 
-        #expect(fresh.statusDescription == "Temperature sensors available")
-        #expect(fresh.menuBarTitle == "CPU 61°C  GPU 55°C")
+        #expect(fresh.statusDescription == "System metrics available")
+        #expect(fresh.menuBarTitle == "CPU 21% 61°C  GPU 11% 55°C  MEM 60%")
+        #expect(fresh.cpuDetailDescription == "CPU 21% · 61°C")
+        #expect(fresh.gpuDetailDescription == "GPU 11% · 55°C")
+        #expect(fresh.memoryDetailDescription == "Memory 60% (12.0 GB / 20.0 GB)")
         #expect(fresh.lastUpdatedDescription != "Never")
 
         let stale = ThermalManager(
             sensorClient: .mock {
                 ThermalReading(
+                    cpuUsagePercent: 21,
                     cpuCelsius: 61,
                     gpuCelsius: 55,
                     lastUpdated: Date().addingTimeInterval(-ThermalManager.staleInterval - 10),
@@ -1521,16 +1775,19 @@ struct macos_support_toolsTests {
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
+        stale.showSystemStatsInMenuBar = true
         await stale.refresh()
-        #expect(stale.statusDescription == "Temperature reading stale")
+        #expect(stale.statusDescription == "System metrics stale")
 
         let unavailable = ThermalManager(
             sensorClient: .mock { SMCDecoder.reading(cpuSamples: [], gpuSamples: []) },
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
+        unavailable.showSystemStatsInMenuBar = true
         await unavailable.refresh()
-        #expect(unavailable.statusDescription == "Temperature sensors unavailable")
+        #expect(unavailable.statusDescription == "System metrics unavailable")
+        #expect(unavailable.cpuDetailDescription == "CPU unavailable")
     }
 
     @MainActor
@@ -1539,16 +1796,36 @@ struct macos_support_toolsTests {
             try await Task.sleep(for: .seconds(60))
             return .idle
         }, userDefaults: makeIsolatedUserDefaults())
-        manager.showTemperatureInMenuBar = true
+        manager.showSystemStatsInMenuBar = true
         try await pollUntil { manager.isRefreshing }
-        manager.showTemperatureInMenuBar = false
+        manager.showSystemStatsInMenuBar = false
         await Task.yield()
         #expect(manager.reading == .idle)
         #expect(!manager.isRefreshing)
     }
 
+    @MainActor
+    @Test func cancellingStandaloneRefreshResetsIsRefreshing() async throws {
+        let manager = ThermalManager(
+            sensorClient: .mock {
+                try await Task.sleep(for: .seconds(60))
+                return .idle
+            },
+            userDefaults: makeIsolatedUserDefaults(),
+            startsPolling: false
+        )
+
+        let task = Task {
+            await manager.refresh()
+        }
+        try await pollUntil { manager.isRefreshing }
+        task.cancel()
+        await task.value
+        #expect(!manager.isRefreshing)
+    }
+
     /// Enabling the toggle must start a repeating poll, and disabling it must stop it and
-    /// reset the reading rather than leave a stale temperature on screen.
+    /// reset the reading rather than leave stale metrics on screen.
     @MainActor
     @Test func thermalManagerPollsRepeatedlyWhileEnabled() async throws {
         let counter = RefreshCounter()
@@ -1556,6 +1833,8 @@ struct macos_support_toolsTests {
             sensorClient: .mock {
                 let count = await counter.increment()
                 return ThermalReading(
+                    cpuUsagePercent: Double(10 + count),
+                    memoryUsagePercent: 50,
                     cpuCelsius: Double(60 + count),
                     gpuCelsius: nil,
                     lastUpdated: Date(),
@@ -1568,12 +1847,13 @@ struct macos_support_toolsTests {
             pollingInterval: .milliseconds(20)
         )
 
-        manager.showTemperatureInMenuBar = true
+        manager.showSystemStatsInMenuBar = true
 
         try await pollUntil { await counter.value >= 3 }
+        #expect(manager.reading.cpuUsagePercent != nil)
         #expect(manager.reading.cpuCelsius != nil)
 
-        manager.showTemperatureInMenuBar = false
+        manager.showSystemStatsInMenuBar = false
         #expect(manager.reading == .idle)
 
         let afterCancel = await counter.value
@@ -1585,11 +1865,23 @@ struct macos_support_toolsTests {
     @Test func thermalSettingsViewRendersReadingAndErrorStates() async {
         let available = ThermalManager(
             sensorClient: .mock {
-                ThermalReading(cpuCelsius: 61, gpuCelsius: 55, lastUpdated: Date(), status: .available, lastError: nil)
+                ThermalReading(
+                    cpuUsagePercent: 22,
+                    gpuUsagePercent: 14,
+                    memoryUsagePercent: 58,
+                    memoryUsedBytes: 13_958_643_712,
+                    memoryTotalBytes: 25_769_803_776,
+                    cpuCelsius: 61,
+                    gpuCelsius: 55,
+                    lastUpdated: Date(),
+                    status: .available,
+                    lastError: nil
+                )
             },
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
+        available.showSystemStatsInMenuBar = true
         await available.refresh()
         renderForTests(ThermalSettingsView().environment(available))
 
@@ -1598,6 +1890,7 @@ struct macos_support_toolsTests {
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
+        failing.showSystemStatsInMenuBar = true
         // Refresh first so `reading.lastError` is populated and the warning row actually renders.
         await failing.refresh()
         #expect(failing.reading.lastError != nil)
@@ -1605,10 +1898,21 @@ struct macos_support_toolsTests {
     }
 
     @MainActor
-    @Test func menuBarAndSettingsRootRenderWithThermalSection() {
+    @Test func menuBarAndSettingsRootRenderWithThermalSection() async {
         let accessibilityManager = AccessibilityManager()
         let thermalManager = ThermalManager(
-            sensorClient: .mock { .idle },
+            sensorClient: .mock {
+                ThermalReading(
+                    cpuUsagePercent: 19,
+                    gpuUsagePercent: 9,
+                    memoryUsagePercent: 62,
+                    cpuCelsius: 58,
+                    gpuCelsius: 49,
+                    lastUpdated: Date(),
+                    status: .available,
+                    lastError: nil
+                )
+            },
             userDefaults: makeIsolatedUserDefaults(),
             startsPolling: false
         )
@@ -1619,6 +1923,33 @@ struct macos_support_toolsTests {
                 .environment(KeyboardManager(accessibilityManager: accessibilityManager))
                 .environment(MouseManager(accessibilityManager: accessibilityManager))
                 .environment(thermalManager)
+                .environment(LaunchAtLogin())
+        )
+
+        thermalManager.showSystemStatsInMenuBar = true
+        await thermalManager.refresh()
+        renderForTests(
+            MenuBarManager()
+                .environment(accessibilityManager)
+                .environment(KeyboardManager(accessibilityManager: accessibilityManager))
+                .environment(MouseManager(accessibilityManager: accessibilityManager))
+                .environment(thermalManager)
+                .environment(LaunchAtLogin())
+        )
+
+        let failingManager = ThermalManager(
+            sensorClient: .mock { throw ThermalSensorError.serviceUnavailable },
+            userDefaults: makeIsolatedUserDefaults(),
+            startsPolling: false
+        )
+        failingManager.showSystemStatsInMenuBar = true
+        await failingManager.refresh()
+        renderForTests(
+            MenuBarManager()
+                .environment(accessibilityManager)
+                .environment(KeyboardManager(accessibilityManager: accessibilityManager))
+                .environment(MouseManager(accessibilityManager: accessibilityManager))
+                .environment(failingManager)
                 .environment(LaunchAtLogin())
         )
 
@@ -2094,7 +2425,15 @@ private struct FakeSMC {
     }
 }
 
-private extension SMCParamStruct {
+private actor RefreshFlag {
+    var shouldThrow = false
+
+    func setShouldThrow(_ value: Bool) {
+        shouldThrow = value
+    }
+}
+
+private nonisolated extension SMCParamStruct {
     mutating func setBytesForTests(_ values: [UInt8]) {
         withUnsafeMutableBytes(of: &bytes) { rawBuffer in
             for (index, value) in values.prefix(rawBuffer.count).enumerated() {

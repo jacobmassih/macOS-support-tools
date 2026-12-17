@@ -33,13 +33,17 @@ struct macos_support_toolsApp: App {
                 .environment(launchAtLogin)
                 .environment(thermalManager)
         } label: {
-            // The icon is the app's identity and stays put. Enabling the temperature
-            // readout only appends text beside it; with the readout off the menu bar
-            // item is the bare icon, exactly as before this feature existed.
-            if thermalManager.showTemperatureInMenuBar {
-                Label(thermalManager.menuBarTitle, systemImage: "wrench.and.screwdriver")
+            // The icon is the app's identity and stays put. Enabling system stats only
+            // appends text beside it; with the readout off the menu bar item is the bare icon.
+            if thermalManager.showSystemStatsInMenuBar {
+                HStack(spacing: 4) {
+                    Image(systemName: "wrench.and.screwdriver")
+                    Text(thermalManager.menuBarTitle)
+                        .monospacedDigit()
+                }
             } else {
                 Image(systemName: "wrench.and.screwdriver")
+                    .accessibilityLabel("Support Tools")
             }
         }
         Window("Settings", id: "main") {
